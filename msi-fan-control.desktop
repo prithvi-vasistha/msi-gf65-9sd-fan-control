@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=MSI Fan Control
+GenericName=Fan Control
+Comment=Set MSI laptop fans to max or normal, or let them boost automatically
+Exec=/usr/local/bin/msi-fan-gui
+Icon=sensors-fan-symbolic
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+Keywords=fan;cooling;temperature;msi;cooler;boost;thermal;
+StartupNotify=true
+Actions=Max;Normal;Auto;
+
+[Desktop Action Max]
+Name=Fans to Max
+Exec=/usr/local/bin/msi-fan max
+
+[Desktop Action Normal]
+Name=Fans to Normal
+Exec=/usr/local/bin/msi-fan normal
+
+[Desktop Action Auto]
+Name=Automatic
+Exec=/usr/local/bin/msi-fan auto

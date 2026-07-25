@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""msi-fan-gui - GTK4/libadwaita front end for msi-fand."""
+
+import json
+import socket
+import sys
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+
+SOCKET_PATH = "/run/msi-fan-control.sock"
+APP_ID = "dev.local.MsiFanControl"
+
+CSS = b"""
+.boost-on   { color: #e01b24; font-weight: bold; }
+.boost-off  { color: #26a269; font-weight: bold; }
+.readout    { font-size: 1.6rem; font-weight: bold; }
+.mode-btn   { padding: 10px 18px; }
+"""
+
+
+class Client:
+    """Thin JSON-over-unix-socket client. Never raises to the UI layer."""
+
+    def __init__(self, path=SOCKET_PATH):
+        self.path = path
+        self.error = None
+
+    def request(self, payload):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(4)
+            s.connect(self.path)
+            with s:
+                s.sendall((json.dumps(payload) + "\n").encode())
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+            resp = json.loads(buf.decode())
+            if not resp.get("ok"):
+                self.error = resp.get("error", "unknown error")
+                return None
+            self.error = None
+            return resp.get("status", {})
+        except OSError as e:
+            self.error = f"daemon unreachable: {e}"
+            return None
+        except ValueError as e:
+            self.error = f"bad response: {e}"
+            return None
+
+    def status(self):
+        return self.request({"cmd": "status"})
+
+    def set_mode(self, mode):
+        return self.request({"cmd": "set_mode", "mode": mode})
+
+    def set_config(self, cfg):
+        return self.request({"cmd": "set_config", "config": cfg})
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="MSI Fan Control")
+        self.set_default_size(460, 720)
+        self.client = Client()
+        self._updating = False
+        self._spins = {}
+
+        toolbar = Adw.ToolbarView()
+        header = Adw.HeaderBar()
+        toolbar.add_top_bar(header)
+
+        self.banner = Adw.Banner(revealed=False)
+        page = Adw.PreferencesPage()
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.append(self.banner)
+        box.append(page)
+        toolbar.set_content(box)
+        self.set_content(toolbar)
+
+        page.add(self._build_status_group())
+        page.add(self._build_mode_group())
+        page.add(self._build_auto_group())
+        page.add(self._build_info_group())
+
+        self.refresh()
+        GLib.timeout_add_seconds(2, self._tick)
+
+    # ---- UI construction -------------------------------------------------
+
+    def _build_status_group(self):
+        g = Adw.PreferencesGroup(title="Live")
+
+        grid = Gtk.Grid(column_homogeneous=True, margin_top=6, margin_bottom=12)
+        self.lbl_cpu = Gtk.Label(label="--")
+        self.lbl_gpu = Gtk.Label(label="--")
+        self.lbl_fan = Gtk.Label(label="--")
+        for i, (cap, lbl) in enumerate(
+            (("CPU", self.lbl_cpu), ("GPU", self.lbl_gpu), ("Fan", self.lbl_fan))
+        ):
+            lbl.add_css_class("readout")
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            caption = Gtk.Label(label=cap)
+            caption.add_css_class("dim-label")
+            cell.append(lbl)
+            cell.append(caption)
+            grid.attach(cell, i, 0, 1, 1)
+        g.add(grid)
+
+        self.row_boost = Adw.ActionRow(title="Cooler Boost")
+        self.lbl_boost = Gtk.Label(label="off")
+        self.lbl_boost.add_css_class("boost-off")
+        self.row_boost.add_suffix(self.lbl_boost)
+        g.add(self.row_boost)
+
+        self.row_reason = Adw.ActionRow(title="Status", subtitle="connecting...")
+        self.row_reason.set_subtitle_lines(3)
+        g.add(self.row_reason)
+
+        self.row_proc = Adw.ActionRow(title="Busiest process", subtitle="--")
+        g.add(self.row_proc)
+        return g
+
+    def _build_mode_group(self):
+        g = Adw.PreferencesGroup(
+            title="Mode",
+            description="Max runs the fans flat out. Auto boosts on heat or a "
+                        "heavy process, then backs off once things cool down.",
+        )
+        bar = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=0, homogeneous=True, margin_top=6,
+        )
+        bar.add_css_class("linked")
+
+        self.mode_buttons = {}
+        first = None
+        for mode, label in (("normal", "Normal"), ("max", "Max"), ("auto", "Auto")):
+            btn = Gtk.ToggleButton(label=label)
+            btn.add_css_class("mode-btn")
+            if first is None:
+                first = btn
+            else:
+                btn.set_group(first)
+            btn.connect("toggled", self._on_mode_toggled, mode)
+            self.mode_buttons[mode] = btn
+            bar.append(btn)
+        g.add(bar)
+        return g
+
+    def _build_auto_group(self):
+        g = Adw.PreferencesGroup(
+            title="Auto rules",
+            description="Applied only while the mode is Auto.",
+        )
+        specs = [
+            ("temp_high", "Boost above", "Boost immediately at this temperature",
+             40, 99, 1, 0, "°C"),
+            ("temp_arm", "Heavy-process arm temp",
+             "A heavy process only boosts once this warm", 40, 99, 1, 0, "°C"),
+            ("temp_low", "Return to normal below",
+             "Drop boost once this cool for the cool-down period", 30, 90, 1, 0, "°C"),
+            ("proc_cores", "Heavy process threshold",
+             "CPU cores a single process must use to count as heavy",
+             0.5, 12, 0.5, 1, "cores"),
+            ("heavy_secs", "Heavy for", "Seconds before a heavy process triggers boost",
+             1, 120, 1, 0, "s"),
+            ("cool_down", "Cool-down", "Seconds of calm before dropping boost",
+             5, 300, 5, 0, "s"),
+        ]
+        for key, title, subtitle, lo, hi, step, digits, unit in specs:
+            adj = Gtk.Adjustment(lower=lo, upper=hi, step_increment=step,
+                                 page_increment=step * 2)
+            row = Adw.SpinRow(title=f"{title} ({unit})", subtitle=subtitle,
+                              adjustment=adj, digits=digits)
+            row.connect("notify::value", self._on_spin_changed, key)
+            self._spins[key] = row
+            g.add(row)
+        return g
+
+    def _build_info_group(self):
+        g = Adw.PreferencesGroup(title="Device")
+        self.row_fw = Adw.ActionRow(title="EC firmware", subtitle="--")
+        self.row_fanmode = Adw.ActionRow(title="Firmware fan mode", subtitle="--")
+        g.add(self.row_fw)
+        g.add(self.row_fanmode)
+        return g
+
+    # ---- events ----------------------------------------------------------
+
+    def _on_mode_toggled(self, btn, mode):
+        if self._updating or not btn.get_active():
+            return
+        st = self.client.set_mode(mode)
+        self._apply(st)
+
+    def _on_spin_changed(self, row, _pspec, key):
+        if self._updating:
+            return
+        value = row.get_value()
+        st = self.client.set_config({key: value})
+        self._apply(st, skip_spins=True)
+
+    def _tick(self):
+        self.refresh()
+        return GLib.SOURCE_CONTINUE
+
+    def refresh(self):
+        self._apply(self.client.status())
+
+    # ---- rendering -------------------------------------------------------
+
+    def _apply(self, st, skip_spins=False):
+        if st is None:
+            self.banner.set_title(self.client.error or "daemon unreachable")
+            self.banner.set_revealed(True)
+            self.row_reason.set_subtitle("no connection to msi-fand")
+            return
+        self.banner.set_revealed(False)
+
+        self._updating = True
+        try:
+            def temp(v):
+                return f"{v:.0f}°" if isinstance(v, (int, float)) else "--"
+
+            self.lbl_cpu.set_label(temp(st.get("cpu_temp")))
+            self.lbl_gpu.set_label(temp(st.get("gpu_temp")))
+            fan = st.get("cpu_fan")
+            self.lbl_fan.set_label(f"{fan}%" if isinstance(fan, int) else "--")
+
+            boost = bool(st.get("boost"))
+            self.lbl_boost.set_label("ON" if boost else "off")
+            self.lbl_boost.remove_css_class("boost-on" if not boost else "boost-off")
+            self.lbl_boost.add_css_class("boost-on" if boost else "boost-off")
+
+            self.row_reason.set_subtitle(st.get("reason") or "--")
+
+            top = st.get("top_process")
+            if top:
+                self.row_proc.set_subtitle(
+                    f"{top['name']} (pid {top['pid']}) - {top['cores']:.1f} cores"
+                )
+            elif not st.get("psutil", True):
+                self.row_proc.set_subtitle("python-psutil not installed")
+            else:
+                self.row_proc.set_subtitle("--")
+
+            mode = st.get("mode")
+            btn = self.mode_buttons.get(mode)
+            if btn is not None and not btn.get_active():
+                btn.set_active(True)
+
+            if not skip_spins:
+                cfg = st.get("config") or {}
+                for key, row in self._spins.items():
+                    if key in cfg:
+                        row.set_value(float(cfg[key]))
+
+            self.row_fw.set_subtitle(st.get("fw_version") or "--")
+            fm = st.get("fan_mode") or "--"
+            sm = st.get("shift_mode") or "--"
+            self.row_fanmode.set_subtitle(f"{fm}  (shift: {sm})")
+        finally:
+            self._updating = False
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+            win = Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

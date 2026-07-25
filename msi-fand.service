@@ -1,0 +1,20 @@
+[Unit]
+Description=MSI fan control daemon (msi-ec)
+Documentation=https://github.com/BeardOverflow/msi-ec
+After=systemd-modules-load.service
+Wants=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/modprobe msi_ec
+ExecStart=/usr/local/lib/msi-fan-control/msi-fand
+StateDirectory=msi-fan-control
+Restart=on-failure
+RestartSec=3
+# The daemon needs raw sysfs writes to the EC, so it stays root, but nothing else.
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

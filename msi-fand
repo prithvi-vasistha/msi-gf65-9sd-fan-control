@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""
+msi-fand - fan control daemon for MSI laptops using the msi-ec driver.
+
+Runs as root, owns all EC writes, and exposes a JSON-over-unix-socket API so
+unprivileged clients (the GUI / CLI) can read status and change mode without
+a password prompt.
+
+Modes:
+  normal - cooler boost off, firmware auto curve
+  max    - cooler boost on (fans at 100%)
+  auto   - daemon toggles boost based on temperature and per-process CPU load,
+           with hysteresis so it drops back to normal once things cool down
+"""
+
+import errno
+import grp
+import json
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
+EC = "/sys/devices/platform/msi-ec"
+SOCKET_PATH = "/run/msi-fan-control.sock"
+CONFIG_PATH = "/etc/msi-fan-control.conf"
+STATE_PATH = "/var/lib/msi-fan-control/state.json"
+SOCKET_GROUP = "wheel"
+
+DEFAULT_CONFIG = {
+    # boost on at/above this temperature no matter what is running
+    "temp_high": 78,
+    # in auto mode, a heavy process only triggers boost once we are this warm
+    "temp_arm": 70,
+    # boost off only once we are at/below this and have been calm a while
+    "temp_low": 62,
+    # a process using at least this many full CPU cores counts as "heavy"
+    "proc_cores": 2.0,
+    # a heavy process must persist this long before boosting
+    "heavy_secs": 8,
+    # conditions must stay clear this long before dropping boost
+    "cool_down": 25,
+    # seconds between samples
+    "poll_interval": 2.0,
+}
+
+MODES = ("normal", "max", "auto")
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# --------------------------------------------------------------------------
+# EC access
+# --------------------------------------------------------------------------
+
+def ec_read(name):
+    try:
+        with open(os.path.join(EC, name)) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def ec_write(name, value):
+    try:
+        with open(os.path.join(EC, name), "w") as f:
+            f.write(value)
+        return True
+    except OSError as e:
+        log(f"warn: writing {name}={value}: {e}")
+        return False
+
+
+def ec_read_int(name, lo, hi):
+    """Read an integer EC attribute, returning None if absent or out of range.
+
+    The GPU registers read 0 when the dGPU is powered down, which is not a
+    real temperature.
+    """
+    raw = ec_read(name)
+    if raw is None:
+        return None
+    try:
+        v = int(raw)
+    except ValueError:
+        return None
+    return v if lo <= v <= hi else None
+
+
+def find_hwmon(want):
+    for entry in sorted(os.listdir("/sys/class/hwmon")):
+        base = os.path.join("/sys/class/hwmon", entry)
+        try:
+            with open(os.path.join(base, "name")) as f:
+                if f.read().strip() == want:
+                    return base
+        except OSError:
+            continue
+    return None
+
+
+def hwmon_temp(base, label_hint=None):
+    """Highest temp*_input under a hwmon dir, in degrees C."""
+    if not base:
+        return None
+    best = None
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return None
+    for n in sorted(names):
+        if not (n.startswith("temp") and n.endswith("_input")):
+            continue
+        try:
+            with open(os.path.join(base, n)) as f:
+                v = int(f.read().strip()) / 1000.0
+        except (OSError, ValueError):
+            continue
+        if 0 < v < 130 and (best is None or v > best):
+            best = v
+    return best
+
+
+# --------------------------------------------------------------------------
+# Daemon
+# --------------------------------------------------------------------------
+
+class FanDaemon:
+    def __init__(self):
+        self.config = dict(DEFAULT_CONFIG)
+        self.load_config()
+        self.mode = self.load_state()
+        self.lock = threading.Lock()
+        self.running = True
+
+        self.boost = ec_read("cooler_boost") == "on"
+        self.hot_since = None
+        self.calm_since = None
+        self.last_reason = "startup"
+        self.top_proc = None
+        self.sample = {}
+
+        self._coretemp = find_hwmon("coretemp")
+        self._nvidia = find_hwmon("nvidia") or find_hwmon("amdgpu")
+        self._proc_primed = False
+
+    # ---- persistence -----------------------------------------------------
+
+    def load_config(self):
+        try:
+            with open(CONFIG_PATH) as f:
+                user = json.load(f)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            log(f"warn: bad config {CONFIG_PATH}: {e}")
+            return
+        for k, v in user.items():
+            if k in DEFAULT_CONFIG:
+                self.config[k] = v
+
+    def save_config(self):
+        tmp = CONFIG_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.config, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, CONFIG_PATH)
+
+    def load_state(self):
+        try:
+            with open(STATE_PATH) as f:
+                m = json.load(f).get("mode")
+            if m in MODES:
+                return m
+        except (OSError, ValueError):
+            pass
+        return "auto"
+
+    def save_state(self):
+        try:
+            os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+            tmp = STATE_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"mode": self.mode}, f)
+            os.replace(tmp, STATE_PATH)
+        except OSError as e:
+            log(f"warn: saving state: {e}")
+
+    # ---- sensing ---------------------------------------------------------
+
+    def read_sensors(self):
+        cpu_ec = ec_read_int("cpu/realtime_temperature", 1, 120)
+        gpu_ec = ec_read_int("gpu/realtime_temperature", 1, 120)
+        cpu_pkg = hwmon_temp(self._coretemp)
+        gpu_hw = hwmon_temp(self._nvidia)
+
+        cpu = max([t for t in (cpu_ec, cpu_pkg) if t is not None], default=None)
+        gpu = max([t for t in (gpu_ec, gpu_hw) if t is not None], default=None)
+        hottest = max([t for t in (cpu, gpu) if t is not None], default=None)
+
+        fan = ec_read_int("cpu/realtime_fan_speed", 0, 100)
+        gfan = ec_read_int("gpu/realtime_fan_speed", 0, 100)
+
+        return {
+            "cpu_temp": round(cpu, 1) if cpu is not None else None,
+            "gpu_temp": round(gpu, 1) if gpu is not None else None,
+            "hottest": round(hottest, 1) if hottest is not None else None,
+            "cpu_fan": fan,
+            "gpu_fan": gfan,
+        }
+
+    def read_top_process(self):
+        """Heaviest process, as (name, pid, cores). cores = 1.0 means one full core."""
+        if psutil is None:
+            return None
+        best = None
+        for p in psutil.process_iter(["pid", "name", "cpu_percent"]):
+            try:
+                pct = p.info["cpu_percent"]
+            except (KeyError, psutil.Error):
+                continue
+            if pct is None:
+                continue
+            if best is None or pct > best[2]:
+                best = (p.info.get("name") or "?", p.info.get("pid"), pct)
+        if best is None:
+            return None
+        # First sweep always reports 0.0; ignore it so we do not act on noise.
+        if not self._proc_primed:
+            self._proc_primed = True
+            return None
+        return {"name": best[0], "pid": best[1], "cores": round(best[2] / 100.0, 2)}
+
+    # ---- control ---------------------------------------------------------
+
+    def set_boost(self, on, reason):
+        if on == self.boost:
+            self.last_reason = reason
+            return
+        if ec_write("cooler_boost", "on" if on else "off"):
+            self.boost = on
+            self.last_reason = reason
+            log(f"cooler_boost -> {'on' if on else 'off'} ({reason})")
+
+    def evaluate_auto(self, s, top, now):
+        cfg = self.config
+        temp = s["hottest"]
+        if temp is None:
+            self.set_boost(False, "no temperature reading")
+            return
+
+        heavy = top is not None and top["cores"] >= cfg["proc_cores"]
+        very_hot = temp >= cfg["temp_high"]
+        warm_and_busy = heavy and temp >= cfg["temp_arm"]
+
+        # Track how long a boost-worthy condition has held.
+        if warm_and_busy:
+            if self.hot_since is None:
+                self.hot_since = now
+        else:
+            self.hot_since = None
+
+        trigger = None
+        if very_hot:
+            trigger = f"{temp:.0f}C >= {cfg['temp_high']}C"
+        elif self.hot_since is not None and now - self.hot_since >= cfg["heavy_secs"]:
+            trigger = (f"{top['name']} using {top['cores']:.1f} cores at {temp:.0f}C")
+
+        if trigger:
+            self.calm_since = None
+            self.set_boost(True, trigger)
+            return
+
+        # Nothing calls for boost right now. Only release after a calm period
+        # below the low-water mark, so we do not oscillate.
+        if not self.boost:
+            self.last_reason = f"idle ({temp:.0f}C)"
+            return
+
+        calm = temp <= cfg["temp_low"] and not heavy
+        if calm:
+            if self.calm_since is None:
+                self.calm_since = now
+            elif now - self.calm_since >= cfg["cool_down"]:
+                self.set_boost(False, f"cooled to {temp:.0f}C")
+        else:
+            self.calm_since = None
+            self.last_reason = f"holding boost until <= {cfg['temp_low']}C (now {temp:.0f}C)"
+
+    def tick(self):
+        now = time.monotonic()
+        s = self.read_sensors()
+        top = self.read_top_process()
+
+        with self.lock:
+            mode = self.mode
+            if mode == "max":
+                self.set_boost(True, "manual max")
+            elif mode == "normal":
+                self.set_boost(False, "manual normal")
+            else:
+                self.evaluate_auto(s, top, now)
+
+            self.top_proc = top
+            self.sample = s
+
+    def status(self):
+        with self.lock:
+            s = dict(self.sample)
+            s.update({
+                "mode": self.mode,
+                "boost": self.boost,
+                "reason": self.last_reason,
+                "top_process": self.top_proc,
+                "fan_mode": ec_read("fan_mode"),
+                "shift_mode": ec_read("shift_mode"),
+                "fw_version": ec_read("fw_version"),
+                "config": dict(self.config),
+                "psutil": psutil is not None,
+            })
+            return s
+
+    def set_mode(self, mode):
+        if mode not in MODES:
+            raise ValueError(f"unknown mode {mode!r}")
+        with self.lock:
+            self.mode = mode
+            self.hot_since = None
+            self.calm_since = None
+            self.save_state()
+        log(f"mode -> {mode}")
+
+    def set_config(self, updates):
+        with self.lock:
+            for k, v in updates.items():
+                if k not in DEFAULT_CONFIG:
+                    continue
+                self.config[k] = type(DEFAULT_CONFIG[k])(v)
+            self.save_config()
+        log(f"config updated: {updates}")
+
+    # ---- socket server ---------------------------------------------------
+
+    def handle(self, conn):
+        with conn:
+            conn.settimeout(5)
+            try:
+                data = conn.recv(65536).decode("utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                return
+            if not data:
+                return
+            try:
+                req = json.loads(data)
+                cmd = req.get("cmd")
+                if cmd == "status":
+                    resp = {"ok": True, "status": self.status()}
+                elif cmd == "set_mode":
+                    self.set_mode(req.get("mode"))
+                    self.tick()
+                    resp = {"ok": True, "status": self.status()}
+                elif cmd == "set_config":
+                    self.set_config(req.get("config") or {})
+                    resp = {"ok": True, "status": self.status()}
+                else:
+                    resp = {"ok": False, "error": f"unknown cmd {cmd!r}"}
+            except Exception as e:  # never let a client kill the daemon
+                resp = {"ok": False, "error": str(e)}
+            try:
+                conn.sendall((json.dumps(resp) + "\n").encode())
+            except OSError:
+                pass
+
+    def serve(self):
+        try:
+            os.unlink(SOCKET_PATH)
+        except FileNotFoundError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(SOCKET_PATH)
+        try:
+            gid = grp.getgrnam(SOCKET_GROUP).gr_gid
+            os.chown(SOCKET_PATH, 0, gid)
+            os.chmod(SOCKET_PATH, 0o660)
+        except (KeyError, OSError) as e:
+            log(f"warn: could not set socket ownership: {e}")
+        srv.listen(8)
+        log(f"listening on {SOCKET_PATH}")
+        while self.running:
+            try:
+                conn, _ = srv.accept()
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                break
+            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+
+    def shutdown(self, *_):
+        if not self.running:
+            return
+        self.running = False
+        log("shutting down, restoring auto curve")
+        ec_write("cooler_boost", "off")
+        try:
+            os.unlink(SOCKET_PATH)
+        except OSError:
+            pass
+        os._exit(0)
+
+    def run(self):
+        signal.signal(signal.SIGTERM, self.shutdown)
+        signal.signal(signal.SIGINT, self.shutdown)
+        threading.Thread(target=self.serve, daemon=True).start()
+        log(f"msi-fand started, mode={self.mode}, fw={ec_read('fw_version')}")
+        while self.running:
+            try:
+                self.tick()
+            except Exception as e:
+                log(f"error in tick: {e}")
+            time.sleep(self.config["poll_interval"])
+
+
+def main():
+    if os.geteuid() != 0:
+        sys.exit("msi-fand must run as root")
+    if not os.path.isdir(EC):
+        sys.exit(f"{EC} not found - is the msi-ec module loaded?")
+    if psutil is None:
+        log("warn: python-psutil missing, per-process triggers disabled")
+    FanDaemon().run()
+
+
+if __name__ == "__main__":
+    main()
